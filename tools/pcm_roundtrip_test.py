@@ -195,10 +195,9 @@ def split_payload(payload: bytes, chunk_size: int) -> list[bytes]:
     return [payload[index:index + chunk_size] for index in range(0, len(payload), chunk_size)]
 
 
-def wire_byte_rate(audio: AudioSpec, payload_size: int) -> float:
-    audio_rate = audio.sample_rate * audio.channels * audio.sample_width_bytes
+def wire_byte_rate(payload_byte_rate: float, payload_size: int) -> float:
     overhead = HEADER_SIZE / payload_size
-    return audio_rate * (1.0 + overhead)
+    return payload_byte_rate * (1.0 + overhead)
 
 
 def save_wave(path: Path, audio: AudioSpec, payload: bytes) -> None:
@@ -250,6 +249,11 @@ def build_argument_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Optional path to save the received payload as a WAV file.",
     )
+    parser.add_argument(
+        "--bytes-per-second",
+        type=float,
+        help="Optional payload pacing rate in bytes/second. Overrides the natural audio byte rate.",
+    )
     return parser
 
 
@@ -280,7 +284,10 @@ def main() -> None:
         raise SystemExit("No PCM data to send.")
 
     audio_byte_rate = audio.sample_rate * audio.channels * audio.sample_width_bytes
-    estimated_wire_rate = wire_byte_rate(audio, args.payload_size)
+    send_byte_rate = args.bytes_per_second if args.bytes_per_second else audio_byte_rate
+    if send_byte_rate <= 0:
+        raise SystemExit("--bytes-per-second must be positive.")
+    estimated_wire_rate = wire_byte_rate(send_byte_rate, args.payload_size)
     max_serial_byte_rate = args.baud / 10.0
 
     print(f"Source: {audio.source_name}")
@@ -289,6 +296,7 @@ def main() -> None:
         f"{audio.sample_rate} Hz, {audio.channels} channel(s), {audio.sample_width_bytes * 8}-bit"
     )
     print(f"PCM bytes: {len(audio.payload)} across {frame_count} packet(s)")
+    print(f"Payload pacing rate: {send_byte_rate:.1f} B/s")
     print(f"Estimated wire rate: {estimated_wire_rate:.1f} B/s at {args.baud} baud")
 
     if estimated_wire_rate > 0.8 * max_serial_byte_rate:
@@ -315,14 +323,14 @@ def main() -> None:
             tx_serial.write(build_frame(sequence, payload))
             pcm_sent += len(payload)
 
-            target_time = start_time + pcm_sent / audio_byte_rate
+            target_time = start_time + pcm_sent / send_byte_rate
             delay = target_time - time.perf_counter()
             if delay > 0:
                 time.sleep(delay)
 
         tx_serial.flush()
 
-        deadline = time.monotonic() + max(2.0, len(audio.payload) / audio_byte_rate + 1.5)
+        deadline = time.monotonic() + max(2.0, len(audio.payload) / send_byte_rate + 1.5)
         while time.monotonic() < deadline:
             if len(reader.snapshot()) >= frame_count:
                 break
