@@ -17,7 +17,7 @@ MAGIC = 0x314D4350  # "PCM1"
 HEADER_FORMAT = "<IHIH"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 MAX_PAYLOAD_SIZE = 256
-DEFAULT_BAUD = 921600
+DEFAULT_BAUD = 230400
 
 
 def crc16_ccitt(data: bytes) -> int:
@@ -116,20 +116,24 @@ class RxReader(threading.Thread):
         self.stop_event = threading.Event()
         self.lock = threading.Lock()
         self.received: dict[int, bytes] = {}
+        self.error_message: str | None = None
 
     def run(self) -> None:
-        while not self.stop_event.is_set():
-            chunk = self.serial_port.read(self.serial_port.in_waiting or 1)
-            if not chunk:
-                continue
+        try:
+            while not self.stop_event.is_set():
+                chunk = self.serial_port.read(4096)
+                if not chunk:
+                    continue
 
-            frames = self.parser.feed(chunk)
-            if not frames:
-                continue
+                frames = self.parser.feed(chunk)
+                if not frames:
+                    continue
 
-            with self.lock:
-                for sequence, payload in frames:
-                    self.received.setdefault(sequence, payload)
+                with self.lock:
+                    for sequence, payload in frames:
+                        self.received.setdefault(sequence, payload)
+        except (serial.SerialException, OSError) as exc:
+            self.error_message = str(exc)
 
     def snapshot(self) -> dict[int, bytes]:
         with self.lock:
@@ -208,6 +212,108 @@ def save_wave(path: Path, audio: AudioSpec, payload: bytes) -> None:
         wav_file.writeframes(payload)
 
 
+def open_serial_port(
+    port_name: str,
+    baud: int,
+    retries: int,
+    retry_delay: float,
+    write_timeout: float,
+) -> serial.Serial:
+    last_error: Exception | None = None
+
+    for attempt in range(retries):
+        try:
+            return serial.Serial(port_name, baud, timeout=0.05, write_timeout=write_timeout)
+        except serial.SerialException as exc:
+            last_error = exc
+            if attempt + 1 >= retries:
+                break
+            time.sleep(retry_delay)
+
+    raise SystemExit(
+        "Could not open the COM port after multiple attempts. "
+        "Make sure Arduino IDE Serial Monitor is closed and the port number is correct.\n"
+        f"Details: {last_error}"
+    )
+
+
+def reset_serial_device(
+    serial_port: serial.Serial,
+    pulse_seconds: float,
+) -> None:
+    try:
+        serial_port.dtr = False
+        serial_port.rts = False
+        time.sleep(pulse_seconds)
+        serial_port.reset_input_buffer()
+        serial_port.reset_output_buffer()
+        serial_port.dtr = True
+        serial_port.rts = True
+    except (serial.SerialException, OSError, AttributeError):
+        pass
+
+def reset_and_reopen_serial_port(
+    serial_port: serial.Serial,
+    port_name: str,
+    baud: int,
+    pulse_seconds: float,
+    settle_seconds: float,
+    retries: int,
+    retry_delay: float,
+    write_timeout: float,
+) -> serial.Serial:
+    reset_serial_device(serial_port, pulse_seconds)
+    try:
+        serial_port.close()
+    except (serial.SerialException, OSError):
+        pass
+
+    time.sleep(settle_seconds)
+    reopened = open_serial_port(
+        port_name,
+        baud,
+        retries=retries,
+        retry_delay=retry_delay,
+        write_timeout=write_timeout,
+    )
+    try:
+        reopened.reset_input_buffer()
+        reopened.reset_output_buffer()
+    except (serial.SerialException, OSError):
+        pass
+    return reopened
+
+
+def write_frame_with_retries(
+    serial_port: serial.Serial,
+    frame: bytes,
+    chunk_size: int,
+    retries: int,
+    retry_delay: float,
+) -> None:
+    view = memoryview(frame)
+    offset = 0
+    attempts = 0
+
+    while offset < len(frame):
+        try:
+            end = min(offset + chunk_size, len(frame))
+            written = serial_port.write(view[offset:end])
+            if written <= 0:
+                raise serial.SerialTimeoutException("write returned 0 bytes")
+            offset += written
+            attempts = 0
+        except (serial.SerialTimeoutException, serial.SerialException, OSError) as exc:
+            attempts += 1
+            if attempts > retries:
+                raise SystemExit(
+                    "TX serial write stalled during the test. "
+                    "This usually means the board reset, USB CDC is overloaded, or the COM port changed.\n"
+                    f"Details: {exc}"
+                ) from exc
+            time.sleep(retry_delay)
+
+
 def build_argument_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Stream PCM over TX ESP32 and verify the returned bytes from RX ESP32."
@@ -254,6 +360,60 @@ def build_argument_parser() -> argparse.ArgumentParser:
         type=float,
         help="Optional payload pacing rate in bytes/second. Overrides the natural audio byte rate.",
     )
+    parser.add_argument(
+        "--reset-ports",
+        action=argparse.BooleanOptionalAction,
+        default=False,
+        help="Pulse/reset the COM ports before each run. Disabled by default because ESP32-S3 USB CDC can become unstable when reset from the host.",
+    )
+    parser.add_argument(
+        "--port-open-retries",
+        type=int,
+        default=5,
+        help="How many times to retry opening each COM port.",
+    )
+    parser.add_argument(
+        "--port-open-retry-delay",
+        type=float,
+        default=1.0,
+        help="Seconds to wait between COM port open retries.",
+    )
+    parser.add_argument(
+        "--port-reset-pulse",
+        type=float,
+        default=0.25,
+        help="Seconds to hold the reset control lines low when resetting the ports.",
+    )
+    parser.add_argument(
+        "--port-reset-settle",
+        type=float,
+        default=3.0,
+        help="Seconds to wait after resetting the ports before starting the test.",
+    )
+    parser.add_argument(
+        "--serial-write-timeout",
+        type=float,
+        default=10.0,
+        help="Seconds to allow a TX COM-port write to block before timing out.",
+    )
+    parser.add_argument(
+        "--serial-write-chunk",
+        type=int,
+        default=32,
+        help="How many bytes to write to the TX COM port at a time.",
+    )
+    parser.add_argument(
+        "--serial-write-retries",
+        type=int,
+        default=5,
+        help="How many times to retry a stalled TX serial write chunk.",
+    )
+    parser.add_argument(
+        "--serial-write-retry-delay",
+        type=float,
+        default=0.5,
+        help="Seconds to wait before retrying a stalled TX serial write chunk.",
+    )
     return parser
 
 
@@ -262,6 +422,14 @@ def main() -> None:
 
     if args.payload_size <= 0 or args.payload_size > MAX_PAYLOAD_SIZE:
         raise SystemExit(f"--payload-size must be between 1 and {MAX_PAYLOAD_SIZE}.")
+    if args.serial_write_chunk <= 0:
+        raise SystemExit("--serial-write-chunk must be positive.")
+    if args.serial_write_retries < 0:
+        raise SystemExit("--serial-write-retries cannot be negative.")
+    if args.serial_write_retry_delay < 0:
+        raise SystemExit("--serial-write-retry-delay cannot be negative.")
+    if args.serial_write_timeout <= 0:
+        raise SystemExit("--serial-write-timeout must be positive.")
 
     if args.wav:
         audio = load_wav(args.wav)
@@ -302,11 +470,45 @@ def main() -> None:
     if estimated_wire_rate > 0.8 * max_serial_byte_rate:
         print("Warning: serial link is close to saturation. Reduce sample rate or increase baud.")
 
-    tx_serial = serial.Serial(args.tx_port, args.baud, timeout=0.05, write_timeout=2.0)
-    rx_serial = serial.Serial(args.rx_port, args.baud, timeout=0.05, write_timeout=2.0)
+    tx_serial = open_serial_port(
+        args.tx_port,
+        args.baud,
+        retries=args.port_open_retries,
+        retry_delay=args.port_open_retry_delay,
+        write_timeout=args.serial_write_timeout,
+    )
+    rx_serial = open_serial_port(
+        args.rx_port,
+        args.baud,
+        retries=args.port_open_retries,
+        retry_delay=args.port_open_retry_delay,
+        write_timeout=args.serial_write_timeout,
+    )
     reader: RxReader | None = None
 
     try:
+        if args.reset_ports:
+            tx_serial = reset_and_reopen_serial_port(
+                tx_serial,
+                args.tx_port,
+                args.baud,
+                pulse_seconds=args.port_reset_pulse,
+                settle_seconds=args.port_reset_settle,
+                retries=args.port_open_retries,
+                retry_delay=args.port_open_retry_delay,
+                write_timeout=args.serial_write_timeout,
+            )
+            rx_serial = reset_and_reopen_serial_port(
+                rx_serial,
+                args.rx_port,
+                args.baud,
+                pulse_seconds=args.port_reset_pulse,
+                settle_seconds=args.port_reset_settle,
+                retries=args.port_open_retries,
+                retry_delay=args.port_open_retry_delay,
+                write_timeout=args.serial_write_timeout,
+            )
+
         time.sleep(args.startup_wait)
         tx_serial.reset_input_buffer()
         tx_serial.reset_output_buffer()
@@ -320,7 +522,13 @@ def main() -> None:
         pcm_sent = 0
 
         for sequence, payload in expected_frames.items():
-            tx_serial.write(build_frame(sequence, payload))
+            write_frame_with_retries(
+                tx_serial,
+                build_frame(sequence, payload),
+                chunk_size=args.serial_write_chunk,
+                retries=args.serial_write_retries,
+                retry_delay=args.serial_write_retry_delay,
+            )
             pcm_sent += len(payload)
 
             target_time = start_time + pcm_sent / send_byte_rate
@@ -332,6 +540,12 @@ def main() -> None:
 
         deadline = time.monotonic() + max(2.0, len(audio.payload) / send_byte_rate + 1.5)
         while time.monotonic() < deadline:
+            if reader.error_message:
+                raise SystemExit(
+                    "RX serial connection dropped during the test. "
+                    "This usually means the board reset, the COM port changed, or another app touched it.\n"
+                    f"Details: {reader.error_message}"
+                )
             if len(reader.snapshot()) >= frame_count:
                 break
             time.sleep(0.05)
