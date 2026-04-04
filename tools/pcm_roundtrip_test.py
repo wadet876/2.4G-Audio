@@ -1,0 +1,394 @@
+import argparse
+import math
+import struct
+import threading
+import time
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+
+try:
+    import serial
+except ImportError as exc:  # pragma: no cover - import guard
+    raise SystemExit("pyserial is required. Install it with: pip install pyserial") from exc
+
+
+MAGIC = 0x314D4350  # "PCM1"
+HEADER_FORMAT = "<IHIH"
+HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
+MAX_PAYLOAD_SIZE = 256
+DEFAULT_BAUD = 921600
+
+
+def crc16_ccitt(data: bytes) -> int:
+    crc = 0xFFFF
+
+    for byte in data:
+        crc ^= byte << 8
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+
+    return crc
+
+
+def build_frame(sequence: int, payload: bytes) -> bytes:
+    header = struct.pack(
+        HEADER_FORMAT,
+        MAGIC,
+        len(payload),
+        sequence,
+        crc16_ccitt(payload),
+    )
+    return header + payload
+
+
+@dataclass
+class AudioSpec:
+    sample_rate: int
+    channels: int
+    sample_width_bytes: int
+    payload: bytes
+    source_name: str
+
+
+class FrameParser:
+    def __init__(self, max_payload_size: int) -> None:
+        self.max_payload_size = max_payload_size
+        self.buffer = bytearray()
+        self.magic_bytes = struct.pack("<I", MAGIC)
+        self.bad_crc = 0
+        self.bad_headers = 0
+        self.skipped_bytes = 0
+
+    def feed(self, data: bytes) -> list[tuple[int, bytes]]:
+        self.buffer.extend(data)
+        frames: list[tuple[int, bytes]] = []
+
+        while True:
+            index = self.buffer.find(self.magic_bytes)
+            if index < 0:
+                keep = len(self.magic_bytes) - 1
+                if len(self.buffer) > keep:
+                    self.skipped_bytes += len(self.buffer) - keep
+                    del self.buffer[:-keep]
+                break
+
+            if index > 0:
+                self.skipped_bytes += index
+                del self.buffer[:index]
+
+            if len(self.buffer) < HEADER_SIZE:
+                break
+
+            magic, payload_length, sequence, checksum = struct.unpack_from(
+                HEADER_FORMAT, self.buffer
+            )
+
+            if magic != MAGIC or payload_length > self.max_payload_size:
+                self.bad_headers += 1
+                del self.buffer[0]
+                continue
+
+            frame_size = HEADER_SIZE + payload_length
+            if len(self.buffer) < frame_size:
+                break
+
+            payload = bytes(self.buffer[HEADER_SIZE:frame_size])
+            del self.buffer[:frame_size]
+
+            if crc16_ccitt(payload) != checksum:
+                self.bad_crc += 1
+                continue
+
+            frames.append((sequence, payload))
+
+        return frames
+
+
+class RxReader(threading.Thread):
+    def __init__(self, serial_port: serial.Serial, max_payload_size: int) -> None:
+        super().__init__(daemon=True)
+        self.serial_port = serial_port
+        self.parser = FrameParser(max_payload_size)
+        self.stop_event = threading.Event()
+        self.lock = threading.Lock()
+        self.received: dict[int, bytes] = {}
+
+    def run(self) -> None:
+        while not self.stop_event.is_set():
+            chunk = self.serial_port.read(self.serial_port.in_waiting or 1)
+            if not chunk:
+                continue
+
+            frames = self.parser.feed(chunk)
+            if not frames:
+                continue
+
+            with self.lock:
+                for sequence, payload in frames:
+                    self.received.setdefault(sequence, payload)
+
+    def snapshot(self) -> dict[int, bytes]:
+        with self.lock:
+            return dict(self.received)
+
+    def stop(self) -> None:
+        self.stop_event.set()
+
+
+def generate_tone(
+    sample_rate: int,
+    seconds: float,
+    bits: int,
+    channels: int,
+    frequency_hz: float,
+) -> AudioSpec:
+    sample_count = int(sample_rate * seconds)
+    payload = bytearray()
+
+    for index in range(sample_count):
+        angle = 2.0 * math.pi * frequency_hz * index / sample_rate
+        value = math.sin(angle)
+
+        if bits == 8:
+            sample = bytes([max(0, min(255, int(127.5 + 127.5 * value)))])
+        elif bits == 16:
+            sample = struct.pack("<h", int(32767 * value))
+        else:
+            raise ValueError("Only 8-bit and 16-bit PCM are supported.")
+
+        payload.extend(sample * channels)
+
+    return AudioSpec(
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width_bytes=bits // 8,
+        payload=bytes(payload),
+        source_name=f"{frequency_hz:g} Hz tone",
+    )
+
+
+def load_wav(path: Path) -> AudioSpec:
+    with wave.open(str(path), "rb") as wav_file:
+        channels = wav_file.getnchannels()
+        sample_width_bytes = wav_file.getsampwidth()
+        sample_rate = wav_file.getframerate()
+        frame_count = wav_file.getnframes()
+        payload = wav_file.readframes(frame_count)
+
+    if sample_width_bytes not in (1, 2):
+        raise ValueError("Only 8-bit and 16-bit WAV files are supported.")
+
+    return AudioSpec(
+        sample_rate=sample_rate,
+        channels=channels,
+        sample_width_bytes=sample_width_bytes,
+        payload=payload,
+        source_name=str(path),
+    )
+
+
+def split_payload(payload: bytes, chunk_size: int) -> list[bytes]:
+    return [payload[index:index + chunk_size] for index in range(0, len(payload), chunk_size)]
+
+
+def wire_byte_rate(audio: AudioSpec, payload_size: int) -> float:
+    audio_rate = audio.sample_rate * audio.channels * audio.sample_width_bytes
+    overhead = HEADER_SIZE / payload_size
+    return audio_rate * (1.0 + overhead)
+
+
+def save_wave(path: Path, audio: AudioSpec, payload: bytes) -> None:
+    with wave.open(str(path), "wb") as wav_file:
+        wav_file.setnchannels(audio.channels)
+        wav_file.setsampwidth(audio.sample_width_bytes)
+        wav_file.setframerate(audio.sample_rate)
+        wav_file.writeframes(payload)
+
+
+def build_argument_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Stream PCM over TX ESP32 and verify the returned bytes from RX ESP32."
+    )
+    parser.add_argument("--tx-port", default="COM5", help="USB serial port for the TX ESP32.")
+    parser.add_argument("--rx-port", default="COM6", help="USB serial port for the RX ESP32.")
+    parser.add_argument("--baud", type=int, default=DEFAULT_BAUD, help="USB serial baud rate.")
+    parser.add_argument(
+        "--payload-size",
+        type=int,
+        default=192,
+        help="PCM payload bytes per packet. Must be <= 256.",
+    )
+    parser.add_argument("--seconds", type=float, default=5.0, help="Length of generated tone.")
+    parser.add_argument("--sample-rate", type=int, default=8000, help="Sample rate for generated tone.")
+    parser.add_argument(
+        "--bits",
+        type=int,
+        choices=(8, 16),
+        default=8,
+        help="Generated PCM sample width in bits.",
+    )
+    parser.add_argument("--channels", type=int, default=1, help="Number of generated tone channels.")
+    parser.add_argument(
+        "--tone-frequency",
+        type=float,
+        default=440.0,
+        help="Frequency of the generated tone in Hz.",
+    )
+    parser.add_argument("--wav", type=Path, help="Optional WAV file to send instead of a generated tone.")
+    parser.add_argument(
+        "--startup-wait",
+        type=float,
+        default=4.0,
+        help="Seconds to wait after opening the serial ports before streaming.",
+    )
+    parser.add_argument(
+        "--save-rx-wav",
+        type=Path,
+        help="Optional path to save the received payload as a WAV file.",
+    )
+    return parser
+
+
+def main() -> None:
+    args = build_argument_parser().parse_args()
+
+    if args.payload_size <= 0 or args.payload_size > MAX_PAYLOAD_SIZE:
+        raise SystemExit(f"--payload-size must be between 1 and {MAX_PAYLOAD_SIZE}.")
+
+    if args.wav:
+        audio = load_wav(args.wav)
+    else:
+        audio = generate_tone(
+            sample_rate=args.sample_rate,
+            seconds=args.seconds,
+            bits=args.bits,
+            channels=args.channels,
+            frequency_hz=args.tone_frequency,
+        )
+
+    source_chunks = split_payload(audio.payload, args.payload_size)
+    expected_frames = {
+        sequence: chunk for sequence, chunk in enumerate(source_chunks)
+    }
+    frame_count = len(expected_frames)
+
+    if frame_count == 0:
+        raise SystemExit("No PCM data to send.")
+
+    audio_byte_rate = audio.sample_rate * audio.channels * audio.sample_width_bytes
+    estimated_wire_rate = wire_byte_rate(audio, args.payload_size)
+    max_serial_byte_rate = args.baud / 10.0
+
+    print(f"Source: {audio.source_name}")
+    print(
+        "Audio format: "
+        f"{audio.sample_rate} Hz, {audio.channels} channel(s), {audio.sample_width_bytes * 8}-bit"
+    )
+    print(f"PCM bytes: {len(audio.payload)} across {frame_count} packet(s)")
+    print(f"Estimated wire rate: {estimated_wire_rate:.1f} B/s at {args.baud} baud")
+
+    if estimated_wire_rate > 0.8 * max_serial_byte_rate:
+        print("Warning: serial link is close to saturation. Reduce sample rate or increase baud.")
+
+    tx_serial = serial.Serial(args.tx_port, args.baud, timeout=0.05, write_timeout=2.0)
+    rx_serial = serial.Serial(args.rx_port, args.baud, timeout=0.05, write_timeout=2.0)
+    reader: RxReader | None = None
+
+    try:
+        time.sleep(args.startup_wait)
+        tx_serial.reset_input_buffer()
+        tx_serial.reset_output_buffer()
+        rx_serial.reset_input_buffer()
+        rx_serial.reset_output_buffer()
+
+        reader = RxReader(rx_serial, args.payload_size)
+        reader.start()
+
+        start_time = time.perf_counter()
+        pcm_sent = 0
+
+        for sequence, payload in expected_frames.items():
+            tx_serial.write(build_frame(sequence, payload))
+            pcm_sent += len(payload)
+
+            target_time = start_time + pcm_sent / audio_byte_rate
+            delay = target_time - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+
+        tx_serial.flush()
+
+        deadline = time.monotonic() + max(2.0, len(audio.payload) / audio_byte_rate + 1.5)
+        while time.monotonic() < deadline:
+            if len(reader.snapshot()) >= frame_count:
+                break
+            time.sleep(0.05)
+
+    finally:
+        if reader is not None:
+            reader.stop()
+            reader.join(timeout=1.0)
+        tx_serial.close()
+        rx_serial.close()
+
+    if reader is None:
+        raise SystemExit("RX reader did not start.")
+
+    received_frames = reader.snapshot()
+
+    missing_packets = 0
+    mismatched_packets = 0
+    mismatched_bytes = 0
+    received_payload_ordered = bytearray()
+
+    for sequence in range(frame_count):
+        expected_payload = expected_frames[sequence]
+        actual_payload = received_frames.get(sequence)
+
+        if actual_payload is None:
+            missing_packets += 1
+            continue
+
+        received_payload_ordered.extend(actual_payload)
+
+        if actual_payload == expected_payload:
+            continue
+
+        mismatched_packets += 1
+        compare_length = min(len(expected_payload), len(actual_payload))
+        mismatched_bytes += sum(
+            1
+            for index in range(compare_length)
+            if expected_payload[index] != actual_payload[index]
+        )
+        mismatched_bytes += abs(len(expected_payload) - len(actual_payload))
+
+    extra_packets = max(0, len(received_frames) - frame_count)
+    packet_loss_rate = missing_packets / frame_count
+    byte_error_rate = mismatched_bytes / len(audio.payload)
+
+    print()
+    print("Verification summary")
+    print(f"Packets sent: {frame_count}")
+    print(f"Packets received: {len(received_frames)}")
+    print(f"Missing packets: {missing_packets}")
+    print(f"Extra packets: {extra_packets}")
+    print(f"Mismatched packets: {mismatched_packets}")
+    print(f"Mismatched bytes: {mismatched_bytes}")
+    print(f"Packet loss rate: {packet_loss_rate:.6f}")
+    print(f"Byte error rate: {byte_error_rate:.6f}")
+    print(f"Parser skipped bytes on RX serial: {reader.parser.skipped_bytes}")
+    print(f"Parser bad headers on RX serial: {reader.parser.bad_headers}")
+    print(f"Parser bad CRC frames on RX serial: {reader.parser.bad_crc}")
+
+    if args.save_rx_wav:
+        save_wave(args.save_rx_wav, audio, bytes(received_payload_ordered))
+        print(f"Saved received audio to {args.save_rx_wav}")
+
+
+if __name__ == "__main__":
+    main()

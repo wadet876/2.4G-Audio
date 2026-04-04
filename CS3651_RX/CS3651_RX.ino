@@ -1,160 +1,168 @@
 #include <WiFi.h>
+#include <WiFiUdp.h>
 
-#ifndef LED_BUILTIN
-#define LED_BUILTIN 2
-#endif
+constexpr bool DEBUG_OUTPUT = false;
+constexpr uint32_t SERIAL_BAUD = 921600;
+constexpr uint16_t UDP_PORT = 3333;
+constexpr size_t MAX_PAYLOAD_SIZE = 256;
+constexpr uint32_t PACKET_MAGIC = 0x314D4350UL;  // "PCM1"
 
-constexpr uint8_t LED_PIN = LED_BUILTIN;
-constexpr uint16_t SERVER_PORT = 3333;
-constexpr unsigned long STEP_INTERVAL_MS = 500;
+const char *AP_SSID = "ESP32-AUDIO";
+const char *AP_PASSWORD = "esp32audio";
 
-const char *AP_SSID = "ESP32-RX";
-const char *AP_PASSWORD = "esp32blink";
+WiFiUDP udp;
 
-WiFiServer server(SERVER_PORT);
-WiFiClient activeClient;
+#pragma pack(push, 1)
+struct PacketHeader {
+  uint32_t magic;
+  uint16_t payloadLength;
+  uint32_t sequence;
+  uint16_t crc16;
+};
+#pragma pack(pop)
 
-String incomingLine;
-String currentSequence;
-size_t currentStep = 0;
-unsigned long lastStepAt = 0;
-bool sequenceRunning = false;
+static_assert(sizeof(PacketHeader) == 12, "Unexpected packet header size.");
 
-String sanitizeSequence(const String &raw) {
-  String cleaned;
+uint8_t udpPacketBuffer[sizeof(PacketHeader) + MAX_PAYLOAD_SIZE];
+uint32_t packetsReceived = 0;
+uint32_t packetsRejected = 0;
+uint32_t packetsMissing = 0;
+uint32_t lastSequence = 0;
+bool haveLastSequence = false;
 
-  for (size_t i = 0; i < raw.length(); ++i) {
-    if (raw[i] == '0' || raw[i] == '1') {
-      cleaned += raw[i];
+uint16_t crc16Ccitt(const uint8_t *data, size_t length) {
+  uint16_t crc = 0xFFFF;
+
+  for (size_t i = 0; i < length; ++i) {
+    crc ^= static_cast<uint16_t>(data[i]) << 8;
+
+    for (uint8_t bit = 0; bit < 8; ++bit) {
+      if (crc & 0x8000) {
+        crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
+      } else {
+        crc <<= 1;
+      }
     }
   }
 
-  return cleaned;
+  return crc;
 }
 
-void setLedFromBit(char bit) {
-  digitalWrite(LED_PIN, bit == '1' ? HIGH : LOW);
-}
-
-void startSequence(const String &sequence) {
-  currentSequence = sequence;
-  currentStep = 0;
-  sequenceRunning = currentSequence.length() > 0;
-
-  if (!sequenceRunning) {
-    digitalWrite(LED_PIN, LOW);
-    return;
-  }
-
-  setLedFromBit(currentSequence[currentStep]);
-  lastStepAt = millis();
-
-  Serial.print("Playing sequence: ");
-  Serial.println(currentSequence);
-}
-
-void processIncomingSequence(const String &rawSequence) {
-  String cleaned = sanitizeSequence(rawSequence);
-
-  if (cleaned.length() == 0) {
-    Serial.println("Ignored empty/invalid sequence.");
-    return;
-  }
-
-  startSequence(cleaned);
-
-  if (activeClient && activeClient.connected()) {
-    activeClient.print("Queued: ");
-    activeClient.println(cleaned);
+void logLine(const char *message) {
+  if (DEBUG_OUTPUT) {
+    Serial.println(message);
   }
 }
 
-void acceptClient() {
-  WiFiClient newClient = server.available();
-  if (newClient) {
-    if (activeClient && activeClient.connected()) {
-      activeClient.stop();
+void emitPayloadForVerification(const PacketHeader &header, const uint8_t *payload) {
+  Serial.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
+
+  if (header.payloadLength > 0) {
+    Serial.write(payload, header.payloadLength);
+  }
+}
+
+void handlePcmPayload(const uint8_t *payload, size_t length) {
+  (void)payload;
+  (void)length;
+
+  // Hook point for future audio output. For ESP32-S3 boards this will usually
+  // be an external I2S DAC or amplifier rather than dacWrite().
+}
+
+void processIncomingUdpPackets() {
+  while (true) {
+    int packetSize = udp.parsePacket();
+    if (packetSize <= 0) {
+      return;
     }
 
-    activeClient = newClient;
-    incomingLine = "";
-
-    Serial.println("TX connected.");
-    activeClient.println("ESP32 RX ready");
-  }
-
-  if (activeClient && !activeClient.connected()) {
-    activeClient.stop();
-    incomingLine = "";
-    Serial.println("TX disconnected.");
-  }
-}
-
-void readClientData() {
-  if (!activeClient || !activeClient.connected()) {
-    return;
-  }
-
-  while (activeClient.available()) {
-    char c = static_cast<char>(activeClient.read());
-
-    if (c == '\n') {
-      processIncomingSequence(incomingLine);
-      incomingLine = "";
+    if (packetSize < static_cast<int>(sizeof(PacketHeader)) ||
+        packetSize > static_cast<int>(sizeof(udpPacketBuffer))) {
+      ++packetsRejected;
+      while (udp.available()) {
+        udp.read();
+      }
+      logLine("Rejected UDP packet with invalid size.");
       continue;
     }
 
-    if (c != '\r') {
-      incomingLine += c;
+    int bytesRead = udp.read(udpPacketBuffer, sizeof(udpPacketBuffer));
+    if (bytesRead != packetSize) {
+      ++packetsRejected;
+      logLine("Rejected truncated UDP packet.");
+      continue;
     }
+
+    PacketHeader header = {};
+    memcpy(&header, udpPacketBuffer, sizeof(header));
+    uint8_t *payload = udpPacketBuffer + sizeof(header);
+    size_t actualPayloadLength = static_cast<size_t>(bytesRead) - sizeof(header);
+
+    if (header.magic != PACKET_MAGIC || header.payloadLength != actualPayloadLength) {
+      ++packetsRejected;
+      logLine("Rejected UDP packet with malformed header.");
+      continue;
+    }
+
+    uint16_t calculatedCrc = crc16Ccitt(payload, header.payloadLength);
+    if (calculatedCrc != header.crc16) {
+      ++packetsRejected;
+      logLine("Rejected UDP packet with bad CRC.");
+      continue;
+    }
+
+    if (haveLastSequence && header.sequence > lastSequence + 1) {
+      packetsMissing += header.sequence - lastSequence - 1;
+    }
+
+    haveLastSequence = true;
+    lastSequence = header.sequence;
+    ++packetsReceived;
+
+    handlePcmPayload(payload, header.payloadLength);
+    emitPayloadForVerification(header, payload);
   }
 }
 
-void updateSequencePlayback() {
-  if (!sequenceRunning) {
-    return;
-  }
-
+void maybePrintStats() {
+  static unsigned long lastPrintedAt = 0;
   unsigned long now = millis();
-  if (now - lastStepAt < STEP_INTERVAL_MS) {
+
+  if (!DEBUG_OUTPUT || now - lastPrintedAt < 3000) {
     return;
   }
 
-  lastStepAt = now;
-  ++currentStep;
-
-  if (currentStep >= currentSequence.length()) {
-    sequenceRunning = false;
-    digitalWrite(LED_PIN, LOW);
-    Serial.println("Sequence complete.");
-    return;
-  }
-
-  setLedFromBit(currentSequence[currentStep]);
+  lastPrintedAt = now;
+  Serial.print("RX stats packets=");
+  Serial.print(packetsReceived);
+  Serial.print(" rejected=");
+  Serial.print(packetsRejected);
+  Serial.print(" missing=");
+  Serial.println(packetsMissing);
 }
 
 void setup() {
-  Serial.begin(115200);
-  pinMode(LED_PIN, OUTPUT);
-  digitalWrite(LED_PIN, LOW);
+  Serial.begin(SERIAL_BAUD);
 
   WiFi.mode(WIFI_AP);
+  WiFi.setSleep(false);
   WiFi.softAP(AP_SSID, AP_PASSWORD);
+  udp.begin(UDP_PORT);
 
-  server.begin();
-
-  Serial.println();
-  Serial.println("ESP32 RX ready.");
-  Serial.print("SSID: ");
-  Serial.println(AP_SSID);
-  Serial.print("Password: ");
-  Serial.println(AP_PASSWORD);
-  Serial.print("IP: ");
-  Serial.println(WiFi.softAPIP());
+  if (DEBUG_OUTPUT) {
+    Serial.println();
+    Serial.println("ESP32 RX PCM bridge ready.");
+    Serial.print("SSID: ");
+    Serial.println(AP_SSID);
+    Serial.print("Password: ");
+    Serial.println(AP_PASSWORD);
+    Serial.print("IP: ");
+    Serial.println(WiFi.softAPIP());
+  }
 }
 
 void loop() {
-  acceptClient();
-  readClientData();
-  updateSequencePlayback();
+  processIncomingUdpPackets();
+  maybePrintStats();
 }
