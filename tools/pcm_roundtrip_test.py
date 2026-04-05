@@ -17,7 +17,7 @@ MAGIC = 0x314D4350  # "PCM1"
 HEADER_FORMAT = "<IHIH"
 HEADER_SIZE = struct.calcsize(HEADER_FORMAT)
 MAX_PAYLOAD_SIZE = 256
-DEFAULT_BAUD = 230400
+DEFAULT_BAUD = 921600
 
 
 def crc16_ccitt(data: bytes) -> int:
