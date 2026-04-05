@@ -1,168 +1,160 @@
-#include <WiFi.h>
-#include <WiFiUdp.h>
+#include <ESP_I2S.h>
 
-constexpr bool DEBUG_OUTPUT = false;
-constexpr uint32_t SERIAL_BAUD = 921600;
-constexpr uint16_t UDP_PORT = 3333;
-constexpr size_t MAX_PAYLOAD_SIZE = 256;
-constexpr uint32_t PACKET_MAGIC = 0x314D4350UL;  // "PCM1"
+constexpr uint32_t SERIAL_BAUD = 115200;
+constexpr uint32_t AUDIO_SAMPLE_RATE = 44100;
+constexpr i2s_data_bit_width_t AUDIO_BITS = I2S_DATA_BIT_WIDTH_16BIT;
+constexpr size_t AUDIO_CHANNELS = 2;
+constexpr size_t FRAMES_PER_CHUNK = 128;
 
-const char *AP_SSID = "ESP32-AUDIO";
-const char *AP_PASSWORD = "esp32audio";
+// MAX98357A wiring for the RX ESP32-S3.
+constexpr uint8_t I2S_BCLK_PIN = 5;
+constexpr uint8_t I2S_LRCLK_PIN = 6;
+constexpr uint8_t I2S_DOUT_PIN = 7;
 
-WiFiUDP udp;
+I2SClass i2s;
+bool audioReady = false;
 
-#pragma pack(push, 1)
-struct PacketHeader {
-  uint32_t magic;
-  uint16_t payloadLength;
-  uint32_t sequence;
-  uint16_t crc16;
-};
-#pragma pack(pop)
+void printHelp() {
+  Serial.println("RX MAX98357A audio test ready.");
+  Serial.println("Commands:");
+  Serial.println("  e = echo ping");
+  Serial.println("  t = 440 Hz tone");
+  Serial.println("  h = help");
+}
 
-static_assert(sizeof(PacketHeader) == 12, "Unexpected packet header size.");
+bool initializeAudioOutput() {
+  i2s.setPins(I2S_BCLK_PIN, I2S_LRCLK_PIN, I2S_DOUT_PIN);
+  return i2s.begin(I2S_MODE_STD, AUDIO_SAMPLE_RATE, AUDIO_BITS, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH);
+}
 
-uint8_t udpPacketBuffer[sizeof(PacketHeader) + MAX_PAYLOAD_SIZE];
-uint32_t packetsReceived = 0;
-uint32_t packetsRejected = 0;
-uint32_t packetsMissing = 0;
-uint32_t lastSequence = 0;
-bool haveLastSequence = false;
+bool writeStereoFrames(const int16_t *samples, size_t frameCount) {
+  size_t totalBytes = frameCount * AUDIO_CHANNELS * sizeof(int16_t);
+  size_t writtenBytes = i2s.write(reinterpret_cast<const uint8_t *>(samples), totalBytes);
+  return writtenBytes == totalBytes;
+}
 
-uint16_t crc16Ccitt(const uint8_t *data, size_t length) {
-  uint16_t crc = 0xFFFF;
+bool playSineTone(float frequencyHz, uint32_t durationMs, float amplitudeScale) {
+  static int16_t sampleBuffer[FRAMES_PER_CHUNK * AUDIO_CHANNELS];
+  const float twoPi = 6.28318530718f;
+  const uint32_t totalFrames = static_cast<uint32_t>((static_cast<uint64_t>(AUDIO_SAMPLE_RATE) * durationMs) / 1000ULL);
+  uint32_t framesGenerated = 0;
+  float phase = 0.0f;
+  float phaseStep = twoPi * frequencyHz / static_cast<float>(AUDIO_SAMPLE_RATE);
+  int16_t peak = static_cast<int16_t>(32767.0f * amplitudeScale);
 
-  for (size_t i = 0; i < length; ++i) {
-    crc ^= static_cast<uint16_t>(data[i]) << 8;
+  while (framesGenerated < totalFrames) {
+    size_t framesThisChunk = totalFrames - framesGenerated;
+    if (framesThisChunk > FRAMES_PER_CHUNK) {
+      framesThisChunk = FRAMES_PER_CHUNK;
+    }
 
-    for (uint8_t bit = 0; bit < 8; ++bit) {
-      if (crc & 0x8000) {
-        crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
-      } else {
-        crc <<= 1;
+    for (size_t frame = 0; frame < framesThisChunk; ++frame) {
+      int16_t sample = static_cast<int16_t>(sinf(phase) * peak);
+      sampleBuffer[frame * 2] = sample;
+      sampleBuffer[frame * 2 + 1] = sample;
+
+      phase += phaseStep;
+      if (phase >= twoPi) {
+        phase -= twoPi;
       }
     }
+
+    if (!writeStereoFrames(sampleBuffer, framesThisChunk)) {
+      Serial.println("I2S write failed during tone playback.");
+      return false;
+    }
+
+    framesGenerated += static_cast<uint32_t>(framesThisChunk);
+    yield();
   }
 
-  return crc;
+  return true;
 }
 
-void logLine(const char *message) {
-  if (DEBUG_OUTPUT) {
-    Serial.println(message);
+bool playSilence(uint32_t durationMs) {
+  static int16_t silentBuffer[FRAMES_PER_CHUNK * AUDIO_CHANNELS] = {};
+  const uint32_t totalFrames = static_cast<uint32_t>((static_cast<uint64_t>(AUDIO_SAMPLE_RATE) * durationMs) / 1000ULL);
+  uint32_t framesWritten = 0;
+
+  while (framesWritten < totalFrames) {
+    size_t framesThisChunk = totalFrames - framesWritten;
+    if (framesThisChunk > FRAMES_PER_CHUNK) {
+      framesThisChunk = FRAMES_PER_CHUNK;
+    }
+
+    if (!writeStereoFrames(silentBuffer, framesThisChunk)) {
+      Serial.println("I2S write failed during silence section.");
+      return false;
+    }
+
+    framesWritten += static_cast<uint32_t>(framesThisChunk);
+    yield();
   }
+
+  return true;
 }
 
-void emitPayloadForVerification(const PacketHeader &header, const uint8_t *payload) {
-  Serial.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
-
-  if (header.payloadLength > 0) {
-    Serial.write(payload, header.payloadLength);
-  }
-}
-
-void handlePcmPayload(const uint8_t *payload, size_t length) {
-  (void)payload;
-  (void)length;
-
-  // Hook point for future audio output. For ESP32-S3 boards this will usually
-  // be an external I2S DAC or amplifier rather than dacWrite().
-}
-
-void processIncomingUdpPackets() {
-  while (true) {
-    int packetSize = udp.parsePacket();
-    if (packetSize <= 0) {
-      return;
-    }
-
-    if (packetSize < static_cast<int>(sizeof(PacketHeader)) ||
-        packetSize > static_cast<int>(sizeof(udpPacketBuffer))) {
-      ++packetsRejected;
-      while (udp.available()) {
-        udp.read();
-      }
-      logLine("Rejected UDP packet with invalid size.");
-      continue;
-    }
-
-    int bytesRead = udp.read(udpPacketBuffer, sizeof(udpPacketBuffer));
-    if (bytesRead != packetSize) {
-      ++packetsRejected;
-      logLine("Rejected truncated UDP packet.");
-      continue;
-    }
-
-    PacketHeader header = {};
-    memcpy(&header, udpPacketBuffer, sizeof(header));
-    uint8_t *payload = udpPacketBuffer + sizeof(header);
-    size_t actualPayloadLength = static_cast<size_t>(bytesRead) - sizeof(header);
-
-    if (header.magic != PACKET_MAGIC || header.payloadLength != actualPayloadLength) {
-      ++packetsRejected;
-      logLine("Rejected UDP packet with malformed header.");
-      continue;
-    }
-
-    uint16_t calculatedCrc = crc16Ccitt(payload, header.payloadLength);
-    if (calculatedCrc != header.crc16) {
-      ++packetsRejected;
-      logLine("Rejected UDP packet with bad CRC.");
-      continue;
-    }
-
-    if (haveLastSequence && header.sequence > lastSequence + 1) {
-      packetsMissing += header.sequence - lastSequence - 1;
-    }
-
-    haveLastSequence = true;
-    lastSequence = header.sequence;
-    ++packetsReceived;
-
-    handlePcmPayload(payload, header.payloadLength);
-    emitPayloadForVerification(header, payload);
+void playSimpleTone() {
+  Serial.println("Playing 440 Hz tone...");
+  if (playSineTone(440.0f, 1500, 0.32f)) {
+    Serial.println("Tone finished.");
   }
 }
 
-void maybePrintStats() {
-  static unsigned long lastPrintedAt = 0;
-  unsigned long now = millis();
+void playEchoPing() {
+  Serial.println("Playing echo ping...");
 
-  if (!DEBUG_OUTPUT || now - lastPrintedAt < 3000) {
-    return;
+  bool ok = true;
+  ok = ok && playSineTone(880.0f, 120, 0.48f);
+  ok = ok && playSilence(110);
+  ok = ok && playSineTone(880.0f, 90, 0.28f);
+  ok = ok && playSilence(100);
+  ok = ok && playSineTone(880.0f, 70, 0.16f);
+  ok = ok && playSilence(90);
+  ok = ok && playSineTone(880.0f, 50, 0.10f);
+
+  if (ok) {
+    Serial.println("Echo ping finished.");
   }
+}
 
-  lastPrintedAt = now;
-  Serial.print("RX stats packets=");
-  Serial.print(packetsReceived);
-  Serial.print(" rejected=");
-  Serial.print(packetsRejected);
-  Serial.print(" missing=");
-  Serial.println(packetsMissing);
+void handleSerialCommands() {
+  while (Serial.available()) {
+    char command = static_cast<char>(Serial.read());
+
+    if (command == 'e' || command == 'E') {
+      playEchoPing();
+    } else if (command == 't' || command == 'T') {
+      playSimpleTone();
+    } else if (command == 'h' || command == 'H') {
+      printHelp();
+    }
+  }
 }
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  delay(300);
 
-  WiFi.mode(WIFI_AP);
-  WiFi.setSleep(false);
-  WiFi.softAP(AP_SSID, AP_PASSWORD);
-  udp.begin(UDP_PORT);
+  Serial.println();
+  Serial.println("Booting RX MAX98357A audio test...");
 
-  if (DEBUG_OUTPUT) {
-    Serial.println();
-    Serial.println("ESP32 RX PCM bridge ready.");
-    Serial.print("SSID: ");
-    Serial.println(AP_SSID);
-    Serial.print("Password: ");
-    Serial.println(AP_PASSWORD);
-    Serial.print("IP: ");
-    Serial.println(WiFi.softAPIP());
+  audioReady = initializeAudioOutput();
+  if (!audioReady) {
+    Serial.println("I2S init failed. Check BCLK, LRCLK, DIN, power, and speaker wiring.");
+    return;
   }
+
+  printHelp();
+  playEchoPing();
 }
 
 void loop() {
-  processIncomingUdpPackets();
-  maybePrintStats();
+  if (!audioReady) {
+    delay(100);
+    return;
+  }
+
+  handleSerialCommands();
+  delay(10);
 }
