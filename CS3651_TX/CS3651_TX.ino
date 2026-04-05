@@ -1,299 +1,252 @@
-#include <WiFi.h>
-#include <WiFiUdp.h>
+#include <ESP_I2S.h>
+#include <LittleFS.h>
+#include <Wire.h>
 
-constexpr bool DEBUG_OUTPUT = false;
-constexpr uint32_t SERIAL_BAUD = 921600;
-constexpr uint16_t UDP_PORT = 3333;
-constexpr size_t MAX_PAYLOAD_SIZE = 256;
-constexpr uint32_t PACKET_MAGIC = 0x314D4350UL;  // "PCM1"
+#include "ES8388.h"
 
-constexpr unsigned long WIFI_RETRY_MS = 5000;
-constexpr unsigned long WIFI_CONNECT_TIMEOUT_MS = 15000;
+constexpr uint32_t SERIAL_BAUD = 115200;
+constexpr uint32_t I2C_FREQUENCY = 400000;
 
-const char *WIFI_SSID = "ESP32-AUDIO";
-const char *WIFI_PASSWORD = "esp32audio";
-IPAddress receiverIp(192, 168, 4, 1);
+constexpr uint8_t I2C_SDA_PIN = 17;
+constexpr uint8_t I2C_SCL_PIN = 18;
 
-WiFiUDP udp;
+constexpr uint8_t I2S_MCLK_PIN = 4;
+constexpr uint8_t I2S_BCLK_PIN = 5;
+constexpr uint8_t I2S_LRCLK_PIN = 6;
+constexpr uint8_t I2S_DOUT_PIN = 7;
 
-#pragma pack(push, 1)
-struct PacketHeader {
-  uint32_t magic;
-  uint16_t payloadLength;
-  uint32_t sequence;
-  uint16_t crc16;
-};
-#pragma pack(pop)
+constexpr uint32_t STARTUP_SAMPLE_RATE = 44100;
+constexpr char AUDIO_FILE_PATH[] = "/BAK.wav";
 
-static_assert(sizeof(PacketHeader) == 12, "Unexpected packet header size.");
+I2SClass i2s;
+ES8388 codec;
 
-enum class SerialParseState {
-  ReadingHeader,
-  ReadingPayload,
+bool playbackRequested = true;
+bool codecReady = false;
+
+struct RiffHeader {
+  char riff[4];
+  uint32_t chunkSize;
+  char wave[4];
 };
 
-PacketHeader serialHeader = {};
-uint8_t serialPayload[MAX_PAYLOAD_SIZE];
-SerialParseState parseState = SerialParseState::ReadingHeader;
-size_t serialBytesRead = 0;
+struct ChunkHeader {
+  char id[4];
+  uint32_t size;
+};
 
-unsigned long lastWifiAttemptAt = 0;
-wl_status_t lastWifiStatus = WL_IDLE_STATUS;
-bool wifiConnectInProgress = false;
-bool wifiWasConnected = false;
+struct FmtChunkBody {
+  uint16_t audioFormat;
+  uint16_t numChannels;
+  uint32_t sampleRate;
+  uint32_t byteRate;
+  uint16_t blockAlign;
+  uint16_t bitsPerSample;
+};
 
-uint32_t packetsForwarded = 0;
-uint32_t serialFrameErrors = 0;
-uint32_t wifiDropCount = 0;
-
-uint16_t crc16Ccitt(const uint8_t *data, size_t length) {
-  uint16_t crc = 0xFFFF;
-
-  for (size_t i = 0; i < length; ++i) {
-    crc ^= static_cast<uint16_t>(data[i]) << 8;
-
-    for (uint8_t bit = 0; bit < 8; ++bit) {
-      if (crc & 0x8000) {
-        crc = static_cast<uint16_t>((crc << 1) ^ 0x1021);
-      } else {
-        crc <<= 1;
-      }
-    }
-  }
-
-  return crc;
+bool readExact(File &file, uint8_t *buffer, size_t length) {
+  return file.read(buffer, length) == static_cast<int>(length);
 }
 
-void resetSerialParser() {
-  parseState = SerialParseState::ReadingHeader;
-  serialBytesRead = 0;
-  memset(&serialHeader, 0, sizeof(serialHeader));
-}
-
-void logLine(const char *message) {
-  if (DEBUG_OUTPUT) {
-    Serial.println(message);
+void skipChunkPadding(File &file, uint32_t chunkSize) {
+  if (chunkSize & 1U) {
+    file.seek(file.position() + 1);
   }
 }
 
-void logStatus(const char *prefix, wl_status_t status) {
-  if (!DEBUG_OUTPUT) {
-    return;
-  }
-
-  Serial.print(prefix);
-
-  switch (status) {
-    case WL_IDLE_STATUS:
-      Serial.println("idle");
-      break;
-    case WL_NO_SSID_AVAIL:
-      Serial.println("ssid not found");
-      break;
-    case WL_SCAN_COMPLETED:
-      Serial.println("scan complete");
-      break;
-    case WL_CONNECTED:
-      Serial.println("connected");
-      break;
-    case WL_CONNECT_FAILED:
-      Serial.println("connect failed");
-      break;
-    case WL_CONNECTION_LOST:
-      Serial.println("connection lost");
-      break;
-    case WL_DISCONNECTED:
-      Serial.println("disconnected");
-      break;
-    default:
-      Serial.println("unknown");
-      break;
-  }
+void printHelp() {
+  Serial.println("TX audio test ready.");
+  Serial.println("Commands:");
+  Serial.println("  p = play /BAK.wav from LittleFS");
 }
 
-void beginWifiConnection() {
-  lastWifiAttemptAt = millis();
-  wifiConnectInProgress = true;
+bool initializeAudioHardware() {
+  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY);
 
-  if (DEBUG_OUTPUT) {
-    Serial.print("Connecting to ");
-    Serial.println(WIFI_SSID);
-  }
+  i2s.setPins(I2S_BCLK_PIN, I2S_LRCLK_PIN, I2S_DOUT_PIN, -1, I2S_MCLK_PIN);
 
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-}
-
-void connectToWifiIfNeeded() {
-  wl_status_t status = WiFi.status();
-
-  if (status == WL_CONNECTED) {
-    if (!wifiWasConnected) {
-      logLine("Wi-Fi connected.");
-
-      if (DEBUG_OUTPUT) {
-        Serial.print("TX IP: ");
-        Serial.println(WiFi.localIP());
-      }
-    }
-
-    wifiWasConnected = true;
-    wifiConnectInProgress = false;
-    lastWifiStatus = status;
-    return;
-  }
-
-  if (wifiWasConnected) {
-    logStatus("Wi-Fi lost: ", status);
-    wifiWasConnected = false;
-    wifiConnectInProgress = false;
-  }
-
-  if (status != lastWifiStatus) {
-    logStatus("Wi-Fi status: ", status);
-    lastWifiStatus = status;
-  }
-
-  unsigned long now = millis();
-  if (!wifiConnectInProgress) {
-    beginWifiConnection();
-    return;
-  }
-
-  if (now - lastWifiAttemptAt < WIFI_CONNECT_TIMEOUT_MS) {
-    return;
-  }
-
-  logLine("Retrying Wi-Fi connection...");
-  WiFi.disconnect(false, true);
-  beginWifiConnection();
-}
-
-bool forwardPacket(const PacketHeader &header, const uint8_t *payload) {
-  if (WiFi.status() != WL_CONNECTED) {
-    ++wifiDropCount;
+  if (!i2s.begin(I2S_MODE_STD, STARTUP_SAMPLE_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO, I2S_STD_SLOT_BOTH)) {
+    Serial.println("Failed to initialize I2S.");
     return false;
   }
 
-  if (!udp.beginPacket(receiverIp, UDP_PORT)) {
-    ++wifiDropCount;
+  if (!codec.begin(i2s)) {
+    Serial.println("Failed to initialize ES8388.");
     return false;
   }
 
-  udp.write(reinterpret_cast<const uint8_t *>(&header), sizeof(header));
-
-  if (header.payloadLength > 0) {
-    udp.write(payload, header.payloadLength);
-  }
-
-  if (!udp.endPacket()) {
-    ++wifiDropCount;
-    return false;
-  }
-
-  ++packetsForwarded;
+  codec.setOutputVolume(85, 50);
   return true;
 }
 
-void processCompletedPacket() {
-  if (serialHeader.magic != PACKET_MAGIC) {
-    ++serialFrameErrors;
-    logLine("Dropped packet with bad magic.");
-    resetSerialParser();
-    return;
+bool initializeFilesystem() {
+  if (LittleFS.begin(false)) {
+    return true;
   }
 
-  if (serialHeader.payloadLength > MAX_PAYLOAD_SIZE) {
-    ++serialFrameErrors;
-    logLine("Dropped packet with invalid payload length.");
-    resetSerialParser();
-    return;
-  }
-
-  uint16_t calculatedCrc = crc16Ccitt(serialPayload, serialHeader.payloadLength);
-  if (calculatedCrc != serialHeader.crc16) {
-    ++serialFrameErrors;
-    logLine("Dropped packet with bad CRC.");
-    resetSerialParser();
-    return;
-  }
-
-  forwardPacket(serialHeader, serialPayload);
-  resetSerialParser();
+  Serial.println("Failed to mount LittleFS. Upload CS3651_TX/data/BAK.wav first.");
+  return false;
 }
 
-void processSerialInput() {
-  while (Serial.available()) {
-    uint8_t incomingByte = static_cast<uint8_t>(Serial.read());
+bool playWavFromFilesystem(const char *path) {
+  File audioFile = LittleFS.open(path, FILE_READ);
+  if (!audioFile) {
+    Serial.print("Could not open ");
+    Serial.println(path);
+    return false;
+  }
 
-    if (parseState == SerialParseState::ReadingHeader) {
-      reinterpret_cast<uint8_t *>(&serialHeader)[serialBytesRead++] = incomingByte;
+  RiffHeader riffHeader = {};
+  if (!readExact(audioFile, reinterpret_cast<uint8_t *>(&riffHeader), sizeof(riffHeader))) {
+    Serial.println("Failed to read WAV header.");
+    return false;
+  }
 
-      if (serialBytesRead < sizeof(PacketHeader)) {
-        continue;
+  if (memcmp(riffHeader.riff, "RIFF", 4) != 0 || memcmp(riffHeader.wave, "WAVE", 4) != 0) {
+    Serial.println("File is not a RIFF/WAVE file.");
+    return false;
+  }
+
+  FmtChunkBody format = {};
+  bool haveFormat = false;
+  uint32_t audioBytes = 0;
+
+  while (audioFile.available()) {
+    ChunkHeader chunk = {};
+    if (!readExact(audioFile, reinterpret_cast<uint8_t *>(&chunk), sizeof(chunk))) {
+      Serial.println("Failed while reading WAV chunks.");
+      return false;
+    }
+
+    if (memcmp(chunk.id, "fmt ", 4) == 0) {
+      if (chunk.size < sizeof(FmtChunkBody)) {
+        Serial.println("Unsupported fmt chunk.");
+        return false;
       }
 
-      if (serialHeader.magic != PACKET_MAGIC || serialHeader.payloadLength > MAX_PAYLOAD_SIZE) {
-        ++serialFrameErrors;
-        logLine("Serial header sync lost.");
-        resetSerialParser();
-        continue;
+      if (!readExact(audioFile, reinterpret_cast<uint8_t *>(&format), sizeof(format))) {
+        Serial.println("Failed to read fmt chunk.");
+        return false;
       }
 
-      parseState = SerialParseState::ReadingPayload;
-      serialBytesRead = 0;
-
-      if (serialHeader.payloadLength == 0) {
-        processCompletedPacket();
+      uint32_t fmtExtraBytes = chunk.size - sizeof(FmtChunkBody);
+      if (fmtExtraBytes > 0) {
+        audioFile.seek(audioFile.position() + fmtExtraBytes);
       }
 
+      skipChunkPadding(audioFile, chunk.size);
+      haveFormat = true;
       continue;
     }
 
-    serialPayload[serialBytesRead++] = incomingByte;
-
-    if (serialBytesRead >= serialHeader.payloadLength) {
-      processCompletedPacket();
+    if (memcmp(chunk.id, "data", 4) == 0) {
+      audioBytes = chunk.size;
+      break;
     }
+
+    audioFile.seek(audioFile.position() + chunk.size);
+    skipChunkPadding(audioFile, chunk.size);
   }
+
+  if (!haveFormat || audioBytes == 0) {
+    Serial.println("Could not find usable WAV data.");
+    return false;
+  }
+
+  if (format.audioFormat != 1) {
+    Serial.println("Only PCM WAV files are supported.");
+    return false;
+  }
+
+  if (format.bitsPerSample != 16) {
+    Serial.println("This sketch currently expects 16-bit PCM.");
+    return false;
+  }
+
+  if (format.numChannels < 1 || format.numChannels > 2) {
+    Serial.println("Only mono or stereo WAV files are supported.");
+    return false;
+  }
+
+  Serial.print("Playing ");
+  Serial.print(path);
+  Serial.print(" at ");
+  Serial.print(format.sampleRate);
+  Serial.print(" Hz, ");
+  Serial.print(format.bitsPerSample);
+  Serial.print("-bit, ");
+  Serial.print(format.numChannels);
+  Serial.print(" channel, ");
+  Serial.print(audioBytes);
+  Serial.println(" bytes of PCM.");
+
+  codec.beginPlayback(format.sampleRate, format.bitsPerSample, format.numChannels);
+
+  static uint8_t audioBuffer[4096];
+  uint32_t remaining = audioBytes;
+  while (remaining > 0) {
+    size_t requestSize = remaining > sizeof(audioBuffer) ? sizeof(audioBuffer) : remaining;
+    size_t bytesRead = audioFile.read(audioBuffer, requestSize);
+
+    if (bytesRead == 0) {
+      Serial.println("Stopped early while reading audio data.");
+      codec.endPlayback();
+      return false;
+    }
+
+    size_t bytesWritten = i2s.write(audioBuffer, bytesRead);
+    if (bytesWritten != bytesRead) {
+      Serial.println("I2S write underrun.");
+      codec.endPlayback();
+      return false;
+    }
+
+    remaining -= static_cast<uint32_t>(bytesRead);
+  }
+
+  codec.endPlayback();
+  Serial.println("Playback finished.");
+  return true;
 }
 
-void maybePrintStats() {
-  static unsigned long lastPrintedAt = 0;
-  unsigned long now = millis();
+void handleSerialCommands() {
+  while (Serial.available()) {
+    char command = static_cast<char>(Serial.read());
 
-  if (!DEBUG_OUTPUT || now - lastPrintedAt < 3000) {
-    return;
+    if (command == 'p' || command == 'P') {
+      playbackRequested = true;
+    }
   }
-
-  lastPrintedAt = now;
-  Serial.print("TX stats packets=");
-  Serial.print(packetsForwarded);
-  Serial.print(" serialErrors=");
-  Serial.print(serialFrameErrors);
-  Serial.print(" wifiDrops=");
-  Serial.println(wifiDropCount);
 }
 
 void setup() {
   Serial.begin(SERIAL_BAUD);
+  delay(300);
 
-  WiFi.persistent(false);
-  WiFi.mode(WIFI_STA);
-  WiFi.setSleep(false);
-  WiFi.setAutoReconnect(true);
-  udp.begin(UDP_PORT);
+  Serial.println();
+  Serial.println("Booting TX audio test...");
 
-  if (DEBUG_OUTPUT) {
-    Serial.println();
-    Serial.println("ESP32 TX PCM bridge ready.");
-    Serial.println("Expecting framed PCM packets on USB serial.");
+  if (!initializeFilesystem()) {
+    return;
   }
 
-  beginWifiConnection();
+  codecReady = initializeAudioHardware();
+  if (!codecReady) {
+    Serial.println("Audio init failed. Check wiring.txt power, I2C, I2S, and MCLK.");
+    return;
+  }
+
+  printHelp();
 }
 
 void loop() {
-  connectToWifiIfNeeded();
-  processSerialInput();
-  maybePrintStats();
+  handleSerialCommands();
+
+  if (!codecReady || !playbackRequested) {
+    delay(10);
+    return;
+  }
+
+  playbackRequested = false;
+  playWavFromFilesystem(AUDIO_FILE_PATH);
 }
